@@ -15,7 +15,7 @@ def recovery_path(output: Path) -> Path:
 
 
 def recovery_key(config: dict[str, Any], baseline: dict[str, Any] | None) -> str:
-    value = {"config": config, "baseline": baseline, "formatVersion": 1}
+    value = {"config": config, "baseline": baseline, "formatVersion": 2}
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 

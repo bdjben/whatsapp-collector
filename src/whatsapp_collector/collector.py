@@ -4,6 +4,7 @@ import base64
 from collections import defaultdict
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -26,7 +27,7 @@ from whatsapp_collector.attachment_store import (
 from whatsapp_collector.attachment_retention import AttachmentStorageError
 from whatsapp_collector.chrome_session import ChromeWhatsAppSession
 from whatsapp_collector.devtools_bridge import CHAT_IDENTITY_HELPERS_JS, MEDIA_MESSAGE_HELPERS_JS
-from whatsapp_collector.export_quality import attach_export_quality
+from whatsapp_collector.export_quality import attach_export_quality, represented_photo_ids
 from whatsapp_collector.message_expiry import (
     MESSAGE_EXPIRY_HELPERS_JS, complete_live_capture, confirmed_empty, epoch, expected_expired, expiry_metadata,
 )
@@ -1853,7 +1854,7 @@ class WhatsAppCollector:
             state = result["state"]
             settled = not any(state.get(flag) for flag in ("isLoading", "waitTimedOut", "timedOut", "timeout"))
             complete = complete and settled
-            latest = self._exported_message_epoch(self._latest_exported_message(result["messages"]) or {})
+            latest = self._latest_capture_evidence(result["messages"])
             expected = self._whatsapp_timestamp_epoch(expected_exportable_timestamp)
             stale = not complete and expected is not None and (latest is None or latest + 1 < expected)
             successful = not result["error"] and settled and not stale and (bool(result["messages"]) or confirmed_empty(diagnostics))
@@ -2008,8 +2009,15 @@ class WhatsAppCollector:
                     if (message.get("text") or message.get("attachments")) and not expected_expired(message, now)
                     if (timestamp := self._exported_message_epoch(message)) is not None), default=None)
 
+    @staticmethod
+    def _latest_capture_evidence(messages: list[dict[str, Any]]) -> float | None:
+        # Older exports counted HD uploads as later messages. Keep the actual bubble time for sorting.
+        times = [epoch(m.get("timestamp")) for m in messages]
+        times.extend(epoch(a.get("hdTimestamp")) for m in messages for a in m.get("attachments") or [])
+        return max((t for t in times if t is not None), default=None)
+
     def _annotate_stale_cached_history(self, diagnostics: dict[str, Any], messages: list[dict[str, Any]], expected_timestamp: Any, thread_key: str) -> None:
-        latest = self._exported_message_epoch(self._latest_exported_message(messages) or {})
+        latest = self._latest_capture_evidence(messages)
         expected = self._whatsapp_timestamp_epoch(expected_timestamp)
         previous_latest = self._known_exportable_timestamp(thread_key, [])
         known = max((value for value in (expected, previous_latest) if value is not None), default=None)
@@ -2065,7 +2073,7 @@ class WhatsAppCollector:
             preferred_messages = preferred.get("messages") or preferred.get("recentMessages") or []
             fallback_messages = fallback.get("messages") or fallback.get("recentMessages") or []
             if old_complete or new_complete:
-                authoritative_ids = {m.get("messageId") for m in preferred_messages}
+                authoritative_ids = {m.get("messageId") for m in preferred_messages} | represented_photo_ids(preferred_messages)
                 fallback_messages = [m for m in fallback_messages if m.get("messageId") in authoritative_ids]
             messages = cls._merge_recent_message_exports(
                 preferred_messages, fallback_messages, max_messages=max_messages,
@@ -2243,6 +2251,8 @@ class WhatsAppCollector:
             "sourcesUsed": sources,
             "indexedDbMessageCount": len(indexeddb_messages),
             "openedChatMessageCount": len(opened_chat_messages),
+            "openedChatLatestAt": latest_opened.get("timestamp") if latest_opened else None,
+            "openedChatLatestMessageId": latest_opened.get("messageId") if latest_opened else None,
             "mergedMessageCount": len(merged_messages),
             "maxMessages": max_messages,
             "issues": issues,
@@ -2330,7 +2340,9 @@ class WhatsAppCollector:
                 key = f"anonymous:{anonymous_index}:{message.get('timestamp') or ''}:{message.get('sender') or ''}"
             existing = merged.get(key, {})
             merged[key] = cls._merge_recent_message_dicts(existing, message)
-        return sorted(merged.values(), key=cls._exported_message_epoch_for_sort, reverse=True)[:max_messages]
+        represented = represented_photo_ids(list(merged.values()))
+        logical = (m for key, m in merged.items() if key not in represented or m.get("messageType") != "image")
+        return sorted(logical, key=cls._exported_message_epoch_for_sort, reverse=True)[:max_messages]
 
     @staticmethod
     def _merge_recent_message_dicts(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
@@ -2354,10 +2366,14 @@ class WhatsAppCollector:
     def _merge_attachment_exports(existing: Any, incoming: Any) -> list[dict[str, Any]]:
         combined: dict[str, dict[str, Any]] = {}
         anonymous = 0
-        for attachment in [*(existing or []), *(incoming or [])]:
-            if not isinstance(attachment, dict):
-                continue
+        items = [a for a in [*(existing or []), *(incoming or [])] if isinstance(a, dict)]
+        photo_ids = {a[key]: a["photoMessageId"] for a in items if a.get("photoMessageId") and a.get("hdMessageId")
+                     for key in ("photoMessageId", "hdMessageId")}
+        for attachment in items:
             key = str(attachment.get("attachmentId") or "").strip()
+            photo_id = photo_ids.get(attachment.get("sourceMessageId"))
+            if photo_id:
+                key = "photo:" + photo_id
             if not key:
                 anonymous += 1
                 key = f"anonymous:{anonymous}:{attachment.get('fileName') or ''}:{attachment.get('kind') or ''}"
@@ -2368,18 +2384,27 @@ class WhatsAppCollector:
             current_score = (
                 int(current.get("status") == "downloaded"),
                 int(current.get("verified") is True),
+                int(bool(current.get("hdMessageId")) and current["hdMessageId"] == current.get("sourceMessageId")),
                 int(bool(current.get("localPath") or current.get("relativePath"))),
             )
             incoming_score = (
                 int(attachment.get("status") == "downloaded"),
                 int(attachment.get("verified") is True),
+                int(bool(attachment.get("hdMessageId")) and attachment["hdMessageId"] == attachment.get("sourceMessageId")),
                 int(bool(attachment.get("localPath") or attachment.get("relativePath"))),
             )
             if incoming_score >= current_score:
                 preferred, fallback = attachment, current
             else:
                 preferred, fallback = current, attachment
-            combined[key] = {**fallback, **{field: value for field, value in preferred.items() if value not in (None, "")}}
+            if photo_id and preferred.get("sourceMessageId") != fallback.get("sourceMessageId"):
+                # Never mix paths, digests, sizes or errors between two different encodings.
+                combined[key] = dict(preferred)
+                for field in ("photoMessageId", "hdMessageId", "hdTimestamp"):
+                    if fallback.get(field):
+                        combined[key].setdefault(field, fallback[field])
+            else:
+                combined[key] = {**fallback, **{field: value for field, value in preferred.items() if value not in (None, "")}}
         for attachment in combined.values():
             if attachment.get("status") == "downloaded":
                 attachment.pop("skippedReason", None)
@@ -2460,6 +2485,12 @@ class WhatsAppCollector:
             payload["detectionSource"] = attachment.detection_source
         if attachment.source_message_id:
             payload["sourceMessageId"] = attachment.source_message_id
+        if attachment.hd_message_id:
+            payload["photoMessageId"] = attachment.photo_message_id
+            payload["hdMessageId"] = attachment.hd_message_id
+            payload["hdTimestamp"] = attachment.hd_timestamp
+            if attachment.hd_fallback_reason:
+                payload["hdFallbackReason"] = attachment.hd_fallback_reason
         if attachment.skipped_reason:
             payload["skippedReason"] = attachment.skipped_reason
         if attachment.note:
@@ -2830,6 +2861,20 @@ class WhatsAppCollector:
             }};
             const mediaChildren = msg => waCollectorMediaChildren(msg,
                 chatModel?.msgs?.getModelsArray?.() || chatModel?.msgs?.models || chatModel?.msgs?._models || []);
+            // A dual upload is a second encoding of a photo, not a second chat bubble.
+            // Album -> photo -> HD is two links; ordinary groups of photos remain separate.
+            const hdByPhoto = new Map();
+            const rememberHD = (photo, children) => {{
+                if (photo.type !== 'image' || photo.isViewOnce || photo.associationType === 'HD_IMAGE_DUAL_UPLOAD') return;
+                const id = messageId(photo);
+                const matches = children.filter(child => child.type === 'image' && !child.isViewOnce
+                    && child.associationType === 'HD_IMAGE_DUAL_UPLOAD'
+                    && (waCollectorMessageKey(child.parentMsgKey) || waCollectorMessageKey(child.parentMsgId)) === id
+                    && id.split('_')[1] === openedChatJid && messageId(child).split('_')[1] === openedChatJid
+                    && id.split('_')[0] === messageId(child).split('_')[0]
+                    && (!child.caption || child.caption === photo.caption));
+                if (matches.length === 1) hdByPhoto.set(id, matches[0]);
+            }};
             const domAttachments = async (container, msg) => {{
                 const msgType = String(msg && msg.type || '').toLowerCase();
                 const kind = msgType === 'ptt' ? 'audio' : msgType;
@@ -2880,6 +2925,7 @@ class WhatsAppCollector:
                             encFilehash: typeof child.encFilehash === 'string' ? child.encFilehash : null,
                             directPath: typeof child.directPath === 'string' ? child.directPath : null,
                             sourceMessageId: messageId(child),
+                            timestamp: child.t,
                             detectionSource: 'live-album-child-model'
                         }});
                     }}
@@ -2908,6 +2954,16 @@ class WhatsAppCollector:
             const summarizeMsg = async (msg, container) => {{
                 if (!msg || typeof msg !== 'object') return null;
                 const attachments = await domAttachments(container, msg);
+                for (const attachment of attachments) {{
+                    const photoId = attachment.sourceMessageId || messageId(msg);
+                    const hd = hdByPhoto.get(photoId);
+                    if (!hd || attachment.kind !== 'image') continue;
+                    attachment.hdVariant = {{
+                        sourceMessageId: messageId(hd), kind: 'image', timestamp: hd.t, filehash: hd.filehash,
+                        sizeBytes: hd.size || hd.fileSize, mimeType: hd.mimetype, fileName: hd.filename || hd.fileName,
+                        detectionSource: 'live-hd-dual-upload'
+                    }};
+                }}
                 return {{
                     id: messageId(msg),
                     t: msg.t ?? null,
@@ -2948,16 +3004,29 @@ class WhatsAppCollector:
                 }});
                 return messages.filter(item => item && item.msg && item.msg.id);
             }};
+            const seen = new Map();
+            const albumByChild = new Map();
             const captureMessages = () => {{
                 const visible = visibleMessages();
                 const items = new Map(visible.map(item => [messageId(item.msg), item]));
                 for (const item of visible) {{
-                    if (String(item.msg.type || '').toLowerCase() === 'album') continue;
-                    for (const child of mediaChildren(item.msg)) {{
+                    const children = mediaChildren(item.msg);
+                    if (item.msg.type === 'album') {{
+                        for (const photo of children) {{
+                            albumByChild.set(messageId(photo), item.msg);
+                            if (photo.type === 'image') rememberHD(photo, mediaChildren(photo));
+                        }}
+                        continue;
+                    }}
+                    rememberHD(item.msg, children);
+                    for (const child of children) {{
                         // Keep real media messages separate, without borrowing the parent's image bytes.
                         if (!items.has(messageId(child))) items.set(messageId(child), {{msg: child, container: null}});
                     }}
                 }}
+                // A later scroll can reveal the parent of an already rendered child.
+                for (const id of albumByChild.keys()) {{ items.delete(id); seen.delete(id); }}
+                for (const hd of hdByPhoto.values()) {{ items.delete(messageId(hd)); seen.delete(messageId(hd)); }}
                 return [...items.values()];
             }};
             const scroller = () => document.querySelector('#main [data-testid="conversation-panel-messages"]')
@@ -3074,7 +3143,6 @@ class WhatsAppCollector:
                 initialPanel.scrollTop = initialPanel.scrollHeight;
                 if (initialPanel.scrollTop !== beforeBottom) await waitForState(3000);
             }}
-            const seen = new Map();
             let stableTopPasses = 0;
             let historyStartReached = false;
             for (let pass = 0; pass < maxPasses; pass += 1) {{
@@ -3172,6 +3240,9 @@ class WhatsAppCollector:
                 selectedMediaMessages.set(messageId(item.msg), item.msg);
                 for (const child of mediaChildren(item.msg)) selectedMediaMessages.set(messageId(child), child);
             }}
+            for (const [id, hd] of hdByPhoto) {{
+                if (selectedMediaMessages.has(id)) selectedMediaMessages.set(messageId(hd), hd);
+            }}
             window.__waCollectorSelectedMediaMessages = selectedMediaMessages;
             window.__waCollectorSelectedMediaChatJid = openedChatJid;
             const messages = (await Promise.all(selected.map(item => summarizeMsg(item.msg, item.container)))).filter(Boolean);
@@ -3181,13 +3252,16 @@ class WhatsAppCollector:
             const finalState = sampleState();
             const {{contextLoaded, explicitHistoryStart, modelExportableCount, connection}} = finalState;
             const capturedIds = new Set(messages.map(msg => msg.id));
-            // Album children are represented by their attachments, not additional chat bubbles.
+            // Only an actual exported attachment can establish coverage of its linked models.
             for (const message of messages) {{
-                if (message.type !== 'album') continue;
-                const parent = selected.find(item => messageId(item.msg) === message.id)?.msg;
-                const children = new Set(mediaChildren(parent).map(messageId));
+                const parent = selectedMediaMessages.get(message.id);
+                const children = message.type === 'album' ? new Set(mediaChildren(parent).map(messageId)) : null;
                 for (const attachment of message.attachments || []) {{
-                    if (children.has(attachment.sourceMessageId)) capturedIds.add(attachment.sourceMessageId);
+                    const photoId = attachment.sourceMessageId || message.id;
+                    if (children?.has(photoId)) capturedIds.add(photoId);
+                    const hdId = attachment.hdVariant?.sourceMessageId;
+                    if (hdId && capturedIds.has(photoId) && messageId(hdByPhoto.get(photoId)) === hdId)
+                        capturedIds.add(hdId);
                 }}
             }}
             const modelExportableMessages = finalState.modelExportableMessages;
@@ -3195,9 +3269,19 @@ class WhatsAppCollector:
             const modelCoverageComplete = modelExportableMessages !== null && missingModelMessages.length === 0;
             const capped = maxMessages > 0 && messages.length >= maxMessages;
             const oldestCapturedTime = Math.min(...messages.map(msg => Number(msg.t) || 0));
-            const missingRequiredMessages = missingModelMessages.filter(msg => !capped || !messageId(msg)
-                || !Number.isFinite(Number(msg.t)) || Number(msg.t) <= 0 || oldestCapturedTime <= 0
-                || Number(msg.t) > oldestCapturedTime);
+            // A late upload for a bubble outside the requested window is outside it too.
+            // For an included bubble, still require actual attachment coverage.
+            const bubbleByUpload = new Map(albumByChild);
+            for (const [photoId, hd] of hdByPhoto) {{
+                bubbleByUpload.set(messageId(hd), albumByChild.get(photoId) || seen.get(photoId)?.msg);
+            }}
+            const missingRequiredMessages = missingModelMessages.filter(msg => {{
+                const bubble = bubbleByUpload.get(messageId(msg));
+                if (bubble && capturedIds.has(messageId(bubble))) return true;
+                const t = Number((bubble || msg).t);
+                return !capped || !messageId(msg) || !Number.isFinite(t) || t <= 0 || oldestCapturedTime <= 0
+                    || t > oldestCapturedTime;
+            }});
             const missingIndexedText = [...pendingText.values()].filter(h => !capped || h.t > oldestCapturedTime);
             indexedTextLookup.missingRequired = missingIndexedText.length;
             const existingMissing = new Set(missingRequiredMessages.map(messageId));
@@ -3232,6 +3316,8 @@ class WhatsAppCollector:
                 isLoading, historyStartReached, confirmedEmpty, modelExportableCount,
                 captureIncomplete, incompleteReasons, modelCoverageComplete,
                 indexedTextLookup,
+                representedHDPhotoCount: messages.reduce((count, msg) =>
+                    count + msg.attachments.filter(item => item.hdVariant).length, 0),
                 missingModelMessageCount: missingModelMessages.length, missingRequiredMessageCount: missingRequiredMessages.length,
                 missingRequiredMessages: missingRequiredMessages.map(msg => ({{
                     messageId: messageId(msg), messageType: msg.type || null,
@@ -3555,6 +3641,34 @@ class WhatsAppCollector:
         return grouped
 
     def _coalesce_album_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # Resolve only explicit, unambiguous HD links before folding media into albums.
+        photos = {self._message_id_string(m.get("id")): m for m in messages if m.get("type") == "image"}
+        uploads: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for child in photos.values():
+            if child.get("associationType") != "HD_IMAGE_DUAL_UPLOAD" or child.get("isViewOnce"):
+                continue
+            parent = self._message_id_string(child.get("parentMsgKey")) or self._message_id_string(child.get("parentMsgId"))
+            photo = photos.get(parent)
+            child_id = self._message_id_string(child.get("id"))
+            if (not photo or not child_id or not parent or photo.get("isViewOnce")
+                    or photo.get("associationType") == "HD_IMAGE_DUAL_UPLOAD"
+                    or not self._message_jid_from_storage_key(parent)
+                    or parent.split("_", 2)[:2] != child_id.split("_", 2)[:2]
+                    or (child.get("caption") and child.get("caption") != photo.get("caption"))):
+                continue
+            uploads[parent].append(child)
+        paired = {parent: group[0] for parent, group in uploads.items() if len(group) == 1}
+        if paired:
+            hd_ids = {self._message_id_string(m["id"]) for m in paired.values()}
+            messages = [m for m in messages if self._message_id_string(m.get("id")) not in hd_ids]
+            for index, message in enumerate(messages):
+                hd = paired.get(self._message_id_string(message.get("id")))
+                if hd:
+                    variant = self._attachment_candidates(hd)[0]
+                    variant.update(sourceMessageId=self._message_id_string(hd["id"]), timestamp=hd.get("t"),
+                                   detectionSource="indexeddb-hd-dual-upload")
+                    messages[index] = {**message, "hdVariant": variant}
+
         album_parents = {
             message_id: message
             for message in messages
@@ -3600,6 +3714,8 @@ class WhatsAppCollector:
                         "encFilehash": self._first_string(child, ["encFilehash", "encryptedFileHash"]),
                         "directPath": self._first_string(child, ["directPath"]),
                         "sourceMessageId": child_id,
+                        "timestamp": child.get("t"),
+                        "hdVariant": child.get("hdVariant"),
                         "detectionSource": "indexeddb-album-child-metadata",
                     }
                 )
@@ -3694,17 +3810,28 @@ class WhatsAppCollector:
             store = AttachmentStore(attachments_dir, policy=self._attachment_policy)
         attachments: list[RecentAttachment] = []
         for index, candidate in enumerate(candidates):
-            attachments.append(
-                self._attachment_from_candidate(
-                    candidate,
-                    store=store,
-                    thread_key=thread_key,
-                    message_id=message_id,
-                    index=index,
-                    allow_ui_download=allow_ui_download,
-                    message_timestamp=epoch(message.get("t")) or epoch(message.get("timestamp")),
+            def capture(part: dict[str, Any], *, allow_ui: bool) -> RecentAttachment:
+                return self._attachment_from_candidate(
+                    part, store=store, thread_key=thread_key, message_id=message_id, index=index,
+                    allow_ui_download=allow_ui, message_timestamp=epoch(message.get("t")) or epoch(message.get("timestamp")),
                 )
-            )
+
+            hd = candidate.get("hdVariant")
+            if not hd:
+                attachments.append(capture(candidate, allow_ui=allow_ui_download))
+                continue
+            # Never attribute the standard photo's DOM bytes to the HD model or vice versa.
+            # The variant has its own ID, storage budget check and expected hash.
+            high = capture(hd, allow_ui=False) if AttachmentStore.expected_sha256(hd.get("filehash")) else None
+            if high and high.status == "downloaded":
+                chosen = high
+            else:
+                chosen = capture(candidate, allow_ui=allow_ui_download)
+            attachments.append(replace(
+                chosen, photo_message_id=candidate.get("sourceMessageId") or message_id,
+                hd_message_id=hd["sourceMessageId"], hd_timestamp=self._format_timestamp(hd.get("timestamp")),
+                hd_fallback_reason=high.skipped_reason if high else "missing-hd-hash",
+            ))
         return attachments
 
     def _message_has_exportable_content(self, message: dict[str, Any]) -> bool:
@@ -3750,6 +3877,7 @@ class WhatsAppCollector:
                 "encFilehash": self._first_string(message, ["encFilehash", "encryptedFileHash"]),
                 "directPath": self._first_string(message, ["directPath"]),
                 "detectionSource": "indexeddb-message-metadata",
+                "hdVariant": message.get("hdVariant"),
             }
         ]
 

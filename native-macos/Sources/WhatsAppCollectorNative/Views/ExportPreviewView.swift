@@ -21,7 +21,7 @@ struct ExportPreviewView: View {
 
             if let export = store.export {
                 VStack(spacing: 0) {
-                    if (export.exportWarnings?.isEmpty == false) {
+                    if export.exportWarnings?.isEmpty == false || export.exportQuality?.partialChats.isEmpty == false {
                         warningPanel(export)
                             .padding(.horizontal, 22)
                             .padding(.vertical, 10)
@@ -162,10 +162,19 @@ struct ExportPreviewView: View {
 
     private func warningPanel(_ export: WhatsAppExport) -> some View {
         let skipped = export.exportDiagnostics?.skippedThreads ?? []
+        let partial = export.exportQuality?.partialChats ?? []
         let missingMedia = export.attachmentSummary?.notDownloaded ?? 0
         return DisclosureGroup(isExpanded: $warningDetailsExpanded) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
+                    ForEach(partial) { chat in
+                        Button {
+                            searchText = ""
+                            store.selectedThreadID = chat.threadKey
+                        } label: {
+                            Label("\(chat.title): \(chat.explanation)", systemImage: "exclamationmark.triangle")
+                        }.buttonStyle(.link)
+                    }
                     ForEach(skipped) { chat in
                         Label("\(chat.title): \(chat.explanation)", systemImage: chat.reason == "locked-chat" ? "lock" : "exclamationmark.triangle")
                             .font(.callout)
@@ -181,13 +190,13 @@ struct ExportPreviewView: View {
                             }.buttonStyle(.link)
                         }
                     }
-                    if skipped.isEmpty && missingMedia == 0 {
+                    if skipped.isEmpty && partial.isEmpty && missingMedia == 0 {
                         Text((export.exportWarnings ?? []).joined(separator: "\n")).font(.caption)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
             }.frame(maxHeight: 120)
         } label: {
-            Text("Saved export notes: \(skipped.count) \(skipped.count == 1 ? "chat" : "chats") not collected, \(missingMedia) \(missingMedia == 1 ? "attachment" : "attachments") not downloaded")
+            Text("Saved export notes: \(partial.count) partial, \(skipped.count) skipped, \(missingMedia) \(missingMedia == 1 ? "attachment" : "attachments") not downloaded")
                 .font(.callout).foregroundStyle(.secondary)
         }
     }
@@ -206,7 +215,11 @@ struct ExportPreviewView: View {
                                 .help("Follow-up: \(reason). Not an export error.")
                                 .accessibilityLabel("Follow-up: \(reason)")
                         }
-                        if !thread.sourceWarnings.isEmpty {
+                        if store.export?.exportQuality?.partialChats.contains(where: { $0.id == thread.id }) == true {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .help("Saved with unverified messages. Select this chat for details.")
+                        } else if !thread.sourceWarnings.isEmpty {
                             Image(systemName: "exclamationmark.triangle")
                                 .foregroundStyle(.orange)
                                 .help("Unresolved source warning in the saved export")
@@ -252,6 +265,17 @@ struct ExportPreviewView: View {
                         }
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                    }
+
+                    if let partial = store.export?.exportQuality?.partialChats.first(where: { $0.id == thread.id }) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Label("Saved with unverified messages", systemImage: "exclamationmark.triangle.fill")
+                                .font(.callout.weight(.semibold)).foregroundStyle(.orange)
+                            Text(partial.explanation).font(.callout)
+                            ForEach(partial.affectedMessages) { message in
+                                Text(message.summary).font(.caption).textSelection(.enabled)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
                     }
 
                     GroupBox("Latest Message") {

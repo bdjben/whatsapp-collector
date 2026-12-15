@@ -38,6 +38,10 @@ class RecentAttachment:
     source_message_id: str | None = None
     skipped_reason: str | None = None
     note: str | None = None
+    photo_message_id: str | None = None
+    hd_message_id: str | None = None
+    hd_timestamp: str | None = None
+    hd_fallback_reason: str | None = None
 
 
 @dataclass(frozen=True)

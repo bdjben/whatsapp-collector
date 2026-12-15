@@ -196,6 +196,11 @@ unverified missing messages, and normal recent-message window turnover.
 `exportQuality.issues` contains only blocking errors; nonfatal information and
 warnings are in additive `exportQuality.observations`, so existing consumers
 that require an empty issues array do not reject legitimate expiry or emptiness.
+When a retried, fully loaded chat has a verified latest message but specific
+earlier messages could not be verified, the collector can save the export
+with a `partial-chat-capture` warning. The dashboard links to Export Preview
+for the affected chats, message types and times. This requires another healthy
+live chat and does not override identity, history, connection or storage checks.
 An identity-verified conversation whose history is fully loaded and explicitly
 exhausted may be exported with empty message arrays and null latest-message
 fields. When WhatsApp leaves its history-exhaustion flag false, a bounded,
@@ -345,6 +350,11 @@ WhatsApp albums remain one parent message in `recentMessages`; their complete
 set of child images/videos appears in that message's `attachments` array. Each
 child keeps its own `sourceMessageId`, WhatsApp hash, size, and verification
 result, even when WhatsApp renders only some album tiles on screen.
+When WhatsApp explicitly links an HD copy to a photo, the collector keeps
+one attachment per photo, including in albums. It prefers verified HD bytes
+and falls back to the standard photo when necessary. `photoMessageId` and
+`hdMessageId` identify the pair, `sourceMessageId` identifies the chosen
+copy, and `hdFallbackReason` records why HD was not used.
 
 ## Troubleshooting
 

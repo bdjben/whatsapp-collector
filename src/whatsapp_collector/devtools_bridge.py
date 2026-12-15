@@ -356,12 +356,14 @@ class ChromeDevToolsBridge:
             const loginRequired = /log in|scan|qr code|use whatsapp on your computer|link a device/i.test(bodyText)
                 && !pane;
             const loading = /loading|connecting|syncing/i.test(bodyText) && !pane;
+            const downloadingMessages = !pane && !loginRequired && /your messages are downloading|downloading (your )?messages/i.test(bodyText);
             return JSON.stringify({
                 url: location.href,
                 title: document.title,
                 hasChatPane: !!pane,
                 chatRowCount: chatRows,
                 loginRequired,
+                downloadingMessages,
                 loading,
                 ready: !!pane,
                 bodyPreview: bodyText.slice(0, 220)
@@ -381,12 +383,19 @@ class ChromeDevToolsBridge:
     ) -> dict[str, Any]:
         last_state: dict[str, Any] | None = None
         last_error: Exception | None = None
-        for _ in range(attempts):
+        # The linked device can still be syncing at the usual deadline. Grant one
+        # bounded grace period only for that screen, without bringing the tab forward.
+        grace = min(120, int(60 / delay_seconds)) if require_ready and delay_seconds > 0 else 0
+        for poll in range(attempts + grace):
+            if poll == attempts and not (last_state or {}).get("downloadingMessages"):
+                break
             try:
                 state = self.inspect_whatsapp_readiness()
                 last_state = state
                 if state.get("ready") is True:
                     return state
+                if poll >= attempts and state.get("loginRequired"):
+                    break
                 if state.get("loginRequired") is True and not require_ready:
                     return state
             except Exception as exc:  # pragma: no cover - exercised in live retry paths
@@ -397,6 +406,8 @@ class ChromeDevToolsBridge:
                 preview = str(last_state.get("bodyPreview") or "").strip()
                 if last_state.get("loginRequired") is True:
                     raise WhatsAppLoginRequiredError("WhatsApp Web is not logged in. Choose Show WhatsApp or Launch / Login, then scan the QR code before retrying the export.")
+                if last_state.get("downloadingMessages"):
+                    raise RuntimeError("WhatsApp Web was still downloading messages after the extra wait. Retry when syncing finishes.")
                 detail = f"; page preview: {preview}" if preview else ""
                 raise RuntimeError(f"WhatsApp Web did not finish rendering the chat list before export{detail}")
             if last_error is not None:

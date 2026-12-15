@@ -11,10 +11,26 @@ struct DashboardView: View {
 
                 StatusBanner(
                     busyState: store.busyState,
-                    error: store.lastError ?? store.exportStatusError,
+                    error: store.lastError == store.latestExportAttempt?.failureMessage
+                        ? store.exportStatusError : store.lastError ?? store.exportStatusError,
                     scheduledRunActive: store.scheduledExportIsRunning,
                     scheduledRunText: store.scheduledExportStatusText
                 )
+
+                if !store.isBusy, store.lastError == nil, store.exportStatusError == nil,
+                   let quality = store.export?.exportQuality, let warning = quality.savedWarning {
+                    HStack(alignment: .firstTextBaseline) {
+                        Label(warning, systemImage: "exclamationmark.triangle")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Review in Export") {
+                            store.selectedThreadID = quality.partialChats.first?.threadKey
+                            store.requestSectionChange(.export)
+                        }
+                    }
+                    .padding(12)
+                    .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                }
 
                 if store.exportActivityIsVisible, let progress = store.displayedExportProgress {
                     VStack(alignment: .leading, spacing: 6) {

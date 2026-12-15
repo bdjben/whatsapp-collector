@@ -3,6 +3,28 @@ import XCTest
 @testable import WhatsAppCollectorNative
 
 final class ExportHealthTests: XCTestCase {
+    func testPartialCaptureIsASavedExportWarningWithActionableDetails() throws {
+        let data = Data("""
+        {"threads":[{"threadKey":"example@lid","chatTitle":"Example"}],
+         "exportQuality":{"ok":true,"issues":[],"observations":[
+            {"code":"confirmed-empty-chats","count":2},
+            {"code":"partial-chat-capture","threads":[{"threadKey":"example@lid","chatTitle":"Example",
+             "detail":"1 earlier message could not be verified after retrying.",
+             "messageProblems":[{"messageId":"one","messageType":"image","reason":"not-verified",
+                                  "timestamp":"2026-12-13T16:32:43.000Z","parentMessageId":"album"}]}]}]}}
+        """.utf8)
+        let export = try JSONDecoder().decode(WhatsAppExport.self, from: data)
+        var quality = try XCTUnwrap(export.exportQuality)
+        XCTAssertTrue(quality.issues?.isEmpty == true)
+        XCTAssertEqual(quality.partialChats.map(\.id), [export.threads[0].id])
+        XCTAssertTrue(try XCTUnwrap(quality.savedWarning).contains("Export saved with a gap in Example"))
+        let summary = try XCTUnwrap(quality.partialChats.first?.affectedMessages.first?.summary)
+        XCTAssertTrue(summary.contains("Photo in a media group"))
+        XCTAssertTrue(summary.contains("Not verified"))
+        quality.ok = false
+        XCTAssertNil(quality.savedWarning)
+    }
+
     func testRetainedHistoryGapShowsCountsAndOnlyUnexplainedMissingMessages() throws {
         let report = try XCTUnwrap(ExportFailureReport.decode(retained: """
         {"exportQuality":{"issues":[{"code":"unverified-history-regression","threads":[{

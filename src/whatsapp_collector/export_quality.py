@@ -12,6 +12,20 @@ from whatsapp_collector.message_expiry import complete_live_capture, confirmed_e
 LATEST_CONTENT_UNAVAILABLE_THREAD_LIMIT = 2
 
 
+def represented_photo_ids(messages: list[dict[str, Any]]) -> set[str]:
+    """IDs previously exported as bubbles but now represented by one photo attachment."""
+    covered: set[str] = set()
+    for message in messages:
+        for item in message.get("attachments") or []:
+            if not isinstance(item, dict) or item.get("kind") != "image":
+                continue
+            for key in ("photoMessageId", "hdMessageId"):
+                value = item.get(key)
+                if isinstance(value, str) and value and value != message.get("messageId"):
+                    covered.add(value)
+    return covered
+
+
 class ExportQualityError(RuntimeError):
     def __init__(self, report: dict[str, Any]) -> None:
         self.report = report
@@ -79,6 +93,60 @@ def _incomplete_chat_problem(thread: dict[str, Any]) -> dict[str, Any]:
         "reason": "live-chat-capture-incomplete", "detail": " ".join(details),
         "messageProblems": list(problems.values()), "sourceDiagnostics": diagnostics,
     }
+
+
+def _isolated_capture_gap(thread: dict[str, Any]) -> bool:
+    """Only specific, older omissions after a settled, verified live read may be warnings."""
+    diag = _object(thread.get("sourceDiagnostics"))
+    state = _object(diag.get("captureState"))
+    key = thread.get("threadKey")
+    if (not key or not diag.get("openedChatChecked") or _positive_int(diag.get("captureAttempts")) < 2
+            or not _positive_int(diag.get("openedChatMessageCount")) or "opened-chat" not in (diag.get("sourcesUsed") or [])):
+        return False
+    problems = [i for i in diag.get("issues") or [] if isinstance(i, dict)]
+    if any(i.get("code") in {"cached-history-still-stale", "opened-chat-check-failed", "media-recovery-open-failed",
+                             "matching-message-timestamp-conflict", "indexeddb-newer-than-opened-chat",
+                             "empty-chat-not-confirmed"} for i in problems):
+        return False
+    live_latest = epoch(diag.get("openedChatLatestAt")) or next(
+        (epoch(i["openedChatLatestAt"]) for i in problems if i.get("openedChatLatestAt")), None)
+    messages = _thread_messages(thread)
+    latest_id = diag.get("openedChatLatestMessageId")
+    if not live_latest or not any(epoch(m.get("timestamp")) == live_latest and _message_content_available(m)
+                                  and (not latest_id or m.get("messageId") == latest_id) for m in messages):
+        return False
+
+    def settled(s: dict[str, Any]) -> bool:
+        return (s.get("identityVerified") is True and s.get("resolvedThreadKey") == key
+                and s.get("contextLoaded") is True and s.get("activeLoading") is False
+                and s.get("domModelsResolved") is not False and _object(s.get("emptyEvidence")).get("domModelsResolved") is not False
+                and _object(s.get("connection")).get("connected") is True
+                and not any(s.get(flag) for flag in ("waitTimedOut", "timedOut", "timeout", "disconnectedObserved",
+                                                     "unresolvedObservedContainerCount", "domUnresolvedCount", "confirmedEmpty")))
+
+    reasons = set(state.get("incompleteReasons") or [])
+    missing = state.get("missingRequiredMessages") or []
+    if (not settled(state) or reasons != {"missing-required-model-messages"} or not missing
+            or len(missing) != _positive_int(state.get("missingRequiredMessageCount"))):
+        return False
+    for item in missing:
+        if not isinstance(item, dict) or item.get("messageType") not in {"image", "video", "audio", "ptt", "document", "sticker", "album", "chat"}:
+            return False
+        parts = str(item.get("messageId") or "").split("_", 2)
+        timestamp = epoch(item.get("timestamp"))
+        if (len(parts) != 3 or parts[0] not in {"true", "false"} or parts[1] != key or not parts[2]
+                or not timestamp or timestamp >= live_latest or item["messageId"] == latest_id):
+            return False
+    if diag.get("mediaRecoveryAttempted"):
+        recovery = _object(diag.get("mediaRecoveryCapture"))
+        recheck = _object(recovery.get("captureState"))
+        if not recovery.get("openedChatChecked") or not settled(recheck) or not recovery.get("openedChatMessageCount"):
+            return False
+        if recheck.get("captureIncomplete") or recheck.get("isLoading"):
+            if (set(recheck.get("incompleteReasons") or []) != reasons
+                    or recheck.get("missingRequiredMessages") != missing):
+                return False
+    return True
 
 
 def assess_export_quality(payload: dict[str, Any]) -> dict[str, Any]:
@@ -230,13 +298,45 @@ def assess_export_quality(payload: dict[str, Any]) -> dict[str, Any]:
         if any(issue.get("code") == "cached-history-still-stale"
                for issue in _object(thread.get("sourceDiagnostics")).get("issues", []) if isinstance(issue, dict))
     ]
-    incomplete_live_threads = [
-        _incomplete_chat_problem(thread)
+    incomplete = [
+        thread
         for thread in thread_items if isinstance(thread, dict)
         if _object(thread.get("sourceDiagnostics")).get("captureIncomplete")
         or any(_object(_object(thread.get("sourceDiagnostics")).get("captureState")).get(flag)
                for flag in ("isLoading", "waitTimedOut", "timedOut", "timeout"))
     ]
+    # Preserve the independent history, selection, identity and storage gates. Never
+    # turn a wholesale capture failure into a successful file full of partial chats.
+    incomplete_keys = {t.get("threadKey") for t in incomplete}
+    healthy_peer = False
+    for peer in thread_items:
+        if not isinstance(peer, dict) or peer.get("threadKey") in incomplete_keys or not _thread_messages(peer):
+            continue
+        diag = _object(peer.get("sourceDiagnostics"))
+        state = _object(diag.get("captureState"))
+        if (diag.get("openedChatChecked") and state.get("identityVerified") is True
+                and state.get("resolvedThreadKey") == peer.get("threadKey")):
+            healthy_peer = True
+            break
+    partial_chats, incomplete_live_threads = [], []
+    for thread in incomplete:
+        problem = _incomplete_chat_problem(thread)
+        if not healthy_peer or not _isolated_capture_gap(thread):
+            incomplete_live_threads.append(problem)
+            continue
+        missing = problem["sourceDiagnostics"]["captureState"]["missingRequiredMessages"]
+        for message in problem["messageProblems"]:
+            if message.get("reason") == "not-captured":
+                message["reason"] = "not-verified"
+        noun = "message" if len(missing) == 1 else "messages"
+        problem.update(reason="partial-chat-capture", detail=(
+            f"{len(missing)} earlier {noun} could not be verified after retrying. "
+            "The latest message and other captured content are included."
+        ))
+        partial_chats.append(problem)
+    if partial_chats:
+        issues.append({"code": "partial-chat-capture", "severity": "warning", "threads": partial_chats,
+                       "detail": "Some recent messages could not be verified. Review the affected chats."})
     if incomplete_live_threads:
         issues.append({
             "code": "live-chat-capture-incomplete", "severity": "error", "threads": incomplete_live_threads,
@@ -335,7 +435,7 @@ def assess_export_quality(payload: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "ok": not any(issue.get("severity") == "error" for issue in issues),
-        "rulesVersion": 5,
+        "rulesVersion": 6,
         "attachmentCompleteness": {
             "complete": not missing_attachments,
             "detected": len(attachment_items),
@@ -352,6 +452,7 @@ def assess_export_quality(payload: dict[str, Any]) -> dict[str, Any]:
             "threadCount": thread_count,
             "messageCount": message_count,
             "confirmedEmptyThreadCount": empty_count,
+            "partialChatCount": len(partial_chats),
             "expectedExpiredMessageCount": comparison.get("expectedExpiredMessageCount", 0),
             "unexplainedMissingMessageCount": comparison.get("unexplainedMissingMessageCount", 0),
             "textAvailableCount": text_available_count,
@@ -394,12 +495,14 @@ def compare_export_history(payload: dict[str, Any], previous_export: dict[str, A
         if not previous_records:
             continue
         previous = previous_records[0]
+        messages = _thread_messages(thread)
+        represented = represented_photo_ids(messages)
         old_by_id = {str(message.get("messageId")): message for record in previous_records
-                     for message in _thread_messages(record) if message.get("messageId")}
+                     for message in _thread_messages(record) if message.get("messageId")
+                     and not (message.get("messageType") == "image" and message["messageId"] in represented)}
         old_messages = sorted(old_by_id.values(), key=lambda m: epoch(m.get("timestamp")) or 0, reverse=True)
         if limit:
             old_messages = old_messages[:limit]
-        messages = _thread_messages(thread)
         latest, old_latest = _latest_message_epoch(messages), _latest_message_epoch(old_messages)
         older = old_latest is not None and (latest is None or latest < old_latest - 1)
         shorter = comparable_counts and len(messages) < len(old_messages)
@@ -470,6 +573,11 @@ def attach_export_quality(payload: dict[str, Any], *, previous_export: dict[str,
     if previous_export:
         payload.setdefault("exportDiagnostics", {})["historyComparison"] = compare_export_history(payload, previous_export)
     report = assess_export_quality(payload)
+    warnings = [w for w in payload.get("exportWarnings") or [] if not str(w).startswith("partial-chat-capture:")]
+    if count := report["metrics"]["partialChatCount"]:
+        warnings.append(f"partial-chat-capture:{count}")
+    if warnings or "exportWarnings" in payload:
+        payload["exportWarnings"] = warnings
     payload["exportQuality"] = report
     return report
 

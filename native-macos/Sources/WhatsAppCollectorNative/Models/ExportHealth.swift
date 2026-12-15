@@ -4,6 +4,19 @@ import Contacts
 struct ExportQualitySummary: Decodable, Sendable {
     var ok: Bool?
     var issues: [ExportQualityIssue]?
+    var observations: [ExportQualityIssue]?
+
+    var partialChats: [ExportChatProblem] {
+        guard ok == true else { return [] }
+        return (observations ?? []).filter { $0.code == "partial-chat-capture" }.flatMap(\.affectedChats)
+    }
+
+    var savedWarning: String? {
+        let chats = partialChats
+        guard let first = chats.first else { return nil }
+        if chats.count == 1 { return "Export saved with a gap in \(first.title). \(first.explanation)" }
+        return "Export saved with unverified messages in \(chats.count) chats."
+    }
 }
 
 struct ExportQualityIssue: Decodable, Sendable {
@@ -100,7 +113,11 @@ struct ExportMessageProblem: Codable, Identifiable, Sendable {
         if let timestamp { parts.append(DisplayFormatters.date(timestamp)) }
         if let fileName, !fileName.hasPrefix("attachment-") { parts.append(fileName) }
         if let sizeBytes { parts.append(ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)) }
-        parts.append(reason == "attachment-not-downloaded" ? "Download failed" : "Not captured")
+        switch reason {
+        case "attachment-not-downloaded": parts.append("Download failed")
+        case "not-verified": parts.append("Not verified")
+        default: parts.append("Not captured")
+        }
         return parts.joined(separator: " - ")
     }
 }

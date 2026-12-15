@@ -414,6 +414,26 @@ def test_readiness_retries_never_focus_even_on_failure(monkeypatch, outcome):
     assert len(calls) == 3
 
 
+@pytest.mark.parametrize("outcome", ["ready", "sync", "login", "ordinary"])
+def test_only_active_message_download_gets_one_bounded_grace_period(monkeypatch, outcome):
+    bridge = ChromeDevToolsBridge(port=19220)
+    calls = []
+    def inspect():
+        calls.append(True)
+        if len(calls) == 4 and outcome in {"ready", "login"}:
+            return {"ready": outcome == "ready", "loginRequired": outcome == "login"}
+        return {"downloadingMessages": outcome != "ordinary"}
+    monkeypatch.setattr(bridge, "inspect_whatsapp_readiness", inspect)
+    monkeypatch.setattr(devtools_bridge.time, "sleep", lambda _: None)
+    if outcome == "ready":
+        assert bridge.wait_until_whatsapp_ready(attempts=3, require_ready=True)["ready"]
+    else:
+        expected = {"sync": "still downloading", "login": "not logged in", "ordinary": "did not finish rendering"}
+        with pytest.raises(RuntimeError, match=expected[outcome]):
+            bridge.wait_until_whatsapp_ready(attempts=3, require_ready=True)
+    assert len(calls) == {"ready": 4, "login": 4, "ordinary": 3, "sync": 123}[outcome]
+
+
 def test_visible_media_download_uses_stable_whatsapp_message_id(fake_devtools_server, monkeypatch) -> None:
     port, state = fake_devtools_server
     monkeypatch.setenv("PATH", os.devnull)
